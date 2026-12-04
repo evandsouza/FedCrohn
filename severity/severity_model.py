@@ -24,9 +24,24 @@ import torch.nn.functional as F
 # 1. Architecture — shared trunk + diagnosis head + CORAL severity head
 # ═════════════════════════════════════════════════════════════════════════════
 def attach_severity_heads(model_cls, n_sev_levels=4, pool_genes=False,
-                          pool_mode="mean"):
+                          pool_mode="mean", env_dim=0, env_emb_dim=8):
     """
     Replaces GATCrohnModel.__init__ tail and forward with a two-head version.
+
+    env_dim > 0 adds an environmental-exposure branch (late fusion, from the
+    Env-factors branch design):
+
+        GAT -> flatten -> trunk(64) --+
+                                      +-> concat(72) -+-> diagnosis
+        env -> MLP(env_dim->16->8) ---+               +-> severity (CORAL)
+
+    Fusion is AFTER the trunk on purpose. Concatenating 8 env dims next to the
+    11,056-dim flattened gene vector would leave env as ~0.07% of the trunk
+    input, under 0.3 dropout — the original prototype needed a hard-coded *3.0
+    to make env visible at all. After the trunk it is 8 of 72 inputs to each
+    head, and needs no scaling hack.
+
+    env_dim = 0 reproduces the severity-only model exactly.
 
     CORAL rather than 4-way softmax: SES-CD levels are ORDERED, so predicting
     'severe' when the truth is 'mild' should cost more than predicting
@@ -71,22 +86,39 @@ def attach_severity_heads(model_cls, n_sev_levels=4, pool_genes=False,
             nn.LeakyReLU(),
             nn.Dropout(0.2),
         )
-        self.diag_head = nn.Linear(64, 1)
+        self.env_dim = env_dim
+        head_in = 64
+        if env_dim > 0:
+            self.env_encoder = nn.Sequential(
+                nn.Linear(env_dim, 16),
+                nn.ReLU(),
+                nn.Dropout(0.2),
+                nn.Linear(16, env_emb_dim),
+                nn.ReLU(),
+            )
+            head_in += env_emb_dim
+        else:
+            self.env_encoder = None
 
-        self.sev_fc   = nn.Linear(64, 1, bias=False)
+        self.diag_head = nn.Linear(head_in, 1)
+
+        self.sev_fc   = nn.Linear(head_in, 1, bias=False)
         self.sev_bias = nn.Parameter(torch.zeros(n_sev_levels - 1))
 
         if hasattr(self, "classifier"):
             del self.classifier
 
-        for m in [self.trunk, self.diag_head, self.sev_fc]:
+        init_mods = [self.trunk, self.diag_head, self.sev_fc]
+        if self.env_encoder is not None:
+            init_mods.append(self.env_encoder)
+        for m in init_mods:
             for mod in m.modules() if hasattr(m, "modules") else [m]:
                 if isinstance(mod, nn.Linear):
                     nn.init.xavier_uniform_(mod.weight)
                     if mod.bias is not None:
                         mod.bias.data.fill_(0.01)
 
-    def forward(self, x, GET_ACT=False):
+    def forward(self, x, env=None, GET_ACT=False):
         out, _     = self.gat1(x, self.adj)
         out        = F.leaky_relu(out)
         out, attn2 = self.gat2(out, self.adj)
@@ -103,6 +135,12 @@ def attach_severity_heads(model_cls, n_sev_levels=4, pool_genes=False,
             z = out.view(out.size(0), -1)                     # [B, N*hidden]
 
         h    = self.trunk(z)
+        if self.env_encoder is not None:
+            if env is None:
+                # Never silently zero-fill: a missing env tensor would make the
+                # model look env-aware while ignoring exposures entirely.
+                raise ValueError("model has env_dim > 0 but no env tensor was passed")
+            h = torch.cat([h, self.env_encoder(env)], dim=1)
         diag = self.diag_head(h)
         sev  = self.sev_fc(h) + self.sev_bias
 
@@ -240,14 +278,17 @@ def patch_wrapper_multitask(wrapper_cls, device, dp_sigma=0.0,
     Per-example clipping costs roughly batch_size times more compute.
     """
 
-    def _dp_step(self, X_t, y_diag, y_sev, s_mask, idx, opt, lam, clip):
+    def _env_slice(E_t, idx):
+        return None if E_t is None else E_t[idx]
+
+    def _dp_step(self, X_t, E_t, y_diag, y_sev, s_mask, idx, opt, lam, clip):
         """One DP-SGD step: per-example clip -> sum -> add noise -> average."""
         params = [p for p in self.model.parameters() if p.requires_grad]
         accum  = [torch.zeros_like(p) for p in params]
 
         for i in idx:
             opt.zero_grad()
-            diag, sev = self.model(X_t[i:i + 1])
+            diag, sev = self.model(X_t[i:i + 1], _env_slice(E_t, slice(i, i + 1)))
             loss, _, _ = multitask_loss(diag, sev, y_diag[i:i + 1],
                                         y_sev[i:i + 1], s_mask[i:i + 1],
                                         None, lam)
@@ -266,8 +307,11 @@ def patch_wrapper_multitask(wrapper_cls, device, dp_sigma=0.0,
         opt.step()
 
     def fit(self, X, Y, epochs=50, batch_size=4, weight_decay=1e-4,
-            learning_rate=1e-3, silent=True, lam=0.3, clip=1.0):
+            learning_rate=1e-3, silent=True, lam=0.3, clip=1.0, E=None):
+        """E: optional [n, env_dim] env matrix aligned to X (already scaled)."""
         X_t    = torch.FloatTensor(np.asarray(X, dtype=np.float32)).to(device)
+        E_t    = None if E is None else \
+                 torch.FloatTensor(np.asarray(E, dtype=np.float32)).to(device)
         y_diag = torch.LongTensor([int(y[0]) for y in Y]).to(device)
         y_sev  = torch.LongTensor([max(int(y[1]), 0) for y in Y]).to(device)
         s_mask = torch.FloatTensor([float(y[2]) for y in Y]).to(device)
@@ -294,12 +338,12 @@ def patch_wrapper_multitask(wrapper_cls, device, dp_sigma=0.0,
                 b = perm[s:s + batch_size]
 
                 if dp_pe:
-                    _dp_step(self, X_t, y_diag, y_sev, s_mask, b.tolist(),
+                    _dp_step(self, X_t, E_t, y_diag, y_sev, s_mask, b.tolist(),
                              opt, lam, clip)
                     continue
 
                 opt.zero_grad()
-                diag, sev = self.model(X_t[b])
+                diag, sev = self.model(X_t[b], _env_slice(E_t, b))
                 loss, ld, ls = multitask_loss(diag, sev, y_diag[b], y_sev[b],
                                               s_mask[b], pos_w, lam)
                 loss.backward()
@@ -319,15 +363,18 @@ def patch_wrapper_multitask(wrapper_cls, device, dp_sigma=0.0,
             if not silent:
                 print(f"  epoch {e+1}: loss={tot:.4f}")
 
-    def predict(self, X, Y=None, batch_size=8, GET_ACT=False):
+    def predict(self, X, Y=None, batch_size=8, GET_ACT=False, E=None):
         """Returns (diag_prob [n], sev_level [n], sev_logits [n, K-1])."""
         self.model.to(device).eval()
         X_t = torch.FloatTensor(np.asarray(X, dtype=np.float32)).to(device)
+        E_t = None if E is None else \
+              torch.FloatTensor(np.asarray(E, dtype=np.float32)).to(device)
 
         dp, sl = [], []
         with torch.no_grad():
             for s in range(0, X_t.size(0), batch_size):
-                diag, sev = self.model(X_t[s:s + batch_size])
+                diag, sev = self.model(X_t[s:s + batch_size],
+                                       _env_slice(E_t, slice(s, s + batch_size)))
                 dp.append(torch.sigmoid(diag).squeeze(-1).cpu())
                 sl.append(sev.cpu())
         dp = torch.cat(dp).numpy()

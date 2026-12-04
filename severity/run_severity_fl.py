@@ -17,6 +17,7 @@ import torch as t
 from collections import OrderedDict
 
 from hmp2_loader import make_node_features, PART_COL
+from env_features import fit_env_transform
 from severity_model import (multitask_loss, fedavg_multitask,
                             severity_metrics, diagnosis_metrics,
                             set_severity_prior)
@@ -153,7 +154,18 @@ def run_federated_severity(data, model_cls, wrapper_cls, adj, geneList, DEVICE,
                            n_folds=5, num_rounds=5, epochs_per_client=50,
                            lam=0.3, batch_size=4, seed=42, verbose=True,
                            region_zscore=False, region_flag=False,
-                           top_k_genes=None):
+                           top_k_genes=None, env=None, torch_seed=None,
+                           keep_models=None):
+    """
+    env: output of env_features.build_env_features(), or None for the
+         severity-only model. The model class must have been patched with a
+         matching env_dim. Imputation/scaling is refitted per fold on training
+         rows only.
+    torch_seed: if set, seeds torch before each fold so the env and no-env
+         runs start from matched randomness (folds are matched by `seed`).
+    keep_models: pass an empty list to collect each fold's best global model
+         params + its test split (used for env permutation importance).
+    """
     labels  = data["labels"]
     raw     = data["raw_counts"]
     Y_all   = data["Y"]
@@ -184,6 +196,9 @@ def run_federated_severity(data, model_cls, wrapper_cls, adj, geneList, DEVICE,
                                region_zscore=region_zscore,
                                region_flag=region_flag)
         genesize, numGenes = X.shape[2], X.shape[1]
+        E = None if env is None else fit_env_transform(env["E_raw"], tr_idx)
+        if torch_seed is not None:
+            t.manual_seed(torch_seed + fi)
 
         # Split the training rows into the 4 real hospital clients
         parts, sizes, sevcounts, names = [], [], [], []
@@ -216,7 +231,8 @@ def run_federated_severity(data, model_cls, wrapper_cls, adj, geneList, DEVICE,
                 w.fit([X[i] for i in ci], [Y_all[i] for i in ci],
                       epochs=epochs_per_client, batch_size=batch_size,
                       weight_decay=1e-4, learning_rate=1e-3,
-                      silent=True, lam=lam)
+                      silent=True, lam=lam,
+                      E=None if E is None else E[ci])
                 plist.append(_get_params(cnet))
                 del cnet, w
                 if DEVICE.type == "cuda":
@@ -226,7 +242,8 @@ def run_federated_severity(data, model_cls, wrapper_cls, adj, geneList, DEVICE,
 
             _set_params(global_net, gparams)
             w = wrapper_cls(global_net)
-            prob, lvl, _ = w.predict([X[i] for i in te_idx], batch_size=8)
+            prob, lvl, _ = w.predict([X[i] for i in te_idx], batch_size=8,
+                                     E=None if E is None else E[te_idx])
             del w
 
             dm = diagnosis_metrics(prob, y_diag[te_idx])
@@ -249,9 +266,16 @@ def run_federated_severity(data, model_cls, wrapper_cls, adj, geneList, DEVICE,
                 best_metrics = {**dm, **{f"sev_{k}": v for k, v in sm.items()}}
                 best_site    = evaluate_per_site(labels, y_diag, y_sev, s_mask,
                                                  prob, lvl, te_idx, K)
+                best_model   = {"params": [p.copy() for p in gparams],
+                                "E": E, "X_shape": X.shape}
 
         fold_res.append(best_metrics)
         per_site_folds.append(best_site)
+        if keep_models is not None:
+            keep_models.append({**best_model, "tr_idx": tr_idx,
+                                "te_idx": te_idx, "X": X,
+                                "genesize": genesize, "numGenes": numGenes,
+                                "adj": adj_f, "geneList": gl_f})
         if verbose:
             print(f"  BEST -> MCC={best_metrics['mcc']:.3f} "
                   f"QWK={best_metrics.get('sev_qwk', float('nan')):.3f}")
@@ -280,7 +304,8 @@ def run_federated_severity(data, model_cls, wrapper_cls, adj, geneList, DEVICE,
 def run_centralized_baseline(data, model_cls, wrapper_cls, adj, geneList, DEVICE,
                              n_folds=5, epochs=100, lam=0.3, batch_size=4,
                              seed=42, verbose=True,
-                             region_zscore=False, region_flag=False):
+                             region_zscore=False, region_flag=False,
+                             env=None, torch_seed=None):
     """
     Same folds, same model, no federation — all training rows pooled.
     The gap against the federated run IS your privacy-utility result, and the
@@ -298,6 +323,9 @@ def run_centralized_baseline(data, model_cls, wrapper_cls, adj, geneList, DEVICE
                                region=data.get("region"),
                                region_zscore=region_zscore,
                                region_flag=region_flag)
+        E = None if env is None else fit_env_transform(env["E_raw"], tr_idx)
+        if torch_seed is not None:
+            t.manual_seed(torch_seed + fi)
         net = model_cls(X.shape[2], X.shape[1], adj, geneList).to(DEVICE)
         set_severity_prior(net, y_sev[tr_idx], s_mask[tr_idx], K)
         w = wrapper_cls(net)
@@ -312,8 +340,10 @@ def run_centralized_baseline(data, model_cls, wrapper_cls, adj, geneList, DEVICE
             # fit() resumes from current weights, so n_ckpt * per ~= epochs
             w.fit([X[i] for i in tr_idx], [Y_all[i] for i in tr_idx],
                   epochs=per, batch_size=batch_size, weight_decay=1e-4,
-                  learning_rate=1e-3, silent=True, lam=lam)
-            prob, lvl, _ = w.predict([X[i] for i in te_idx], batch_size=8)
+                  learning_rate=1e-3, silent=True, lam=lam,
+                  E=None if E is None else E[tr_idx])
+            prob, lvl, _ = w.predict([X[i] for i in te_idx], batch_size=8,
+                                     E=None if E is None else E[te_idx])
             dm = diagnosis_metrics(prob, y_diag[te_idx])
             sm = severity_metrics(lvl, y_sev[te_idx], s_mask[te_idx], K)
             score = max(dm["mcc"], 0.0) + sm.get("qwk", 0.0)
@@ -363,3 +393,28 @@ def save_results(fold_res, out_dir="/kaggle/working/results", tag="hmp2_severity
     print("\npooled severity confusion (rows=true, cols=pred):")
     print(conf)
     return df, conf
+
+
+def compare_runs(res_a, res_b, name_a="severity-only", name_b="severity+env",
+                 keys=("mcc", "auc", "sev_spearman", "sev_qwk", "sev_mae_levels")):
+    """
+    Paired per-fold comparison. Both runs must use the same `seed` (same
+    participant folds), otherwise the per-fold deltas mean nothing.
+
+    With 5 folds a sign test is the only honest significance statement:
+    report "env improved QWK in k/5 folds", not a p-value.
+    """
+    import pandas as pd
+    rows = []
+    for k in keys:
+        a = np.array([f.get(k, np.nan) for f in res_a], dtype=float)
+        b = np.array([f.get(k, np.nan) for f in res_b], dtype=float)
+        d = b - a
+        better = (d < 0) if k == "sev_mae_levels" else (d > 0)
+        rows.append({"metric": k,
+                     name_a: np.nanmean(a), name_b: np.nanmean(b),
+                     "delta": np.nanmean(d), "delta_std": np.nanstd(d),
+                     "folds_improved": f"{int(np.nansum(better))}/{len(d)}"})
+    df = pd.DataFrame(rows)
+    print(df.round(4).to_string(index=False))
+    return df

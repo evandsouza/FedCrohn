@@ -161,3 +161,68 @@ a valid (eps, delta) claim requires.
 
 lambda sweep, FedProx, attribution averaged across folds, 3-level severity as a
 primary rather than robustness analysis.
+
+---
+## Environment-aware extension (final model)
+
+Builds environmental factors onto the severity-aware model, using the
+late-fusion design from the `Env-factors-testing` branch but with **real**
+exposures from the HMP2 metadata instead of random placeholder vectors.
+
+```
+GAT -> flatten -> trunk(64) --+
+                              +-> concat(72) -+-> diagnosis
+env -> MLP(d->16->8) ---------+               +-> severity (CORAL)
+```
+
+### What changed
+
+| file | change |
+|---|---|
+| `env_features.py` | **new** — builds the env matrix from HMP2 metadata; per-fold impute/scale; env-only baseline |
+| `severity_model.py` | `attach_severity_heads(..., env_dim=)` adds the env branch; `fit/predict(..., E=)` |
+| `run_severity_fl.py` | `env=`, `torch_seed=`, `keep_models=` arguments; `compare_runs()` for paired ablation |
+| `severity_xai.py` | env permutation importance (held-out) and env gradient attribution, per head |
+| `fedcrohn_severity.ipynb` | data loads before heads; experiments E1–E4 |
+| `smoke_test_env.py` | plumbing test on real metadata + fake expression |
+
+`env_dim=0` (the default) reproduces the severity-only model exactly — same
+parameter keys, same outputs for the same seed (verified).
+
+### Env features (`core`, 21 dims)
+
+| group | features | source | coverage |
+|---|---|---|---|
+| Diet (FFQ, ordinal 0–4) | red meat, processed meat, fish, vegetables, fruits, whole grains, sweets, sugary drinks, dairy, yogurt, probiotic, alcohol | stool visit nearest the biopsy (median gap 0 wk, max 3 wk) | 100% |
+| Antibiotics, current | `Antibiotics` | stool visit nearest the biopsy | 100% |
+| Smoking / early life | ever smoked, childhood smoke exposure, antibiotics before age 1, antibiotics past 6 months | baseline questionnaire | 41–83% |
+| Missing-indicators | one per partially covered item | — | — |
+
+`full` adds the other 9 FFQ items (30 dims).
+
+Design decisions worth defending:
+* **Stool-visit rows only.** Biopsy rows carry `Antibiotics = No` for all 252
+  samples, which would silently zero that feature.
+* **Excluded BMI/weight and immunosuppressants.** Weight loss is a disease
+  symptom and steroids track severity, so both would leak disease state into
+  the "exposure" branch.
+* **Fusion after the trunk**, not next to the 11,056-dim flattened genes — so
+  env needs no `* 3.0` scaling hack.
+* **Imputation + scaling fitted on training rows per fold.**
+
+### Caveats to state up front
+
+* **Reverse causation.** Diet and antibiotic answers are collected *after*
+  diagnosis. Probiotic use is ~0.7 in CD vs ~0.2 in non-IBD — patients change
+  behaviour because of the disease. Env importance is association, not cause.
+* **Smoking is half-missing** (51% coverage). It does show the textbook
+  pattern (ever-smoked 34% CD / 19% UC / 4% non-IBD), but on few patients.
+* **Run E2 (env-only baseline) before claiming any env gain.** On the real
+  labels, env features alone already reach severity QWK ≈ 0.24 ± 0.28 (very
+  noisy across folds) and diagnosis AUC ≈ 0.54.
+
+### Kaggle setup
+
+The `bhanavi1231/hmp2-severity` dataset needs a **new version** with the four
+updated `.py` files plus `env_features.py`. The HMP2 metadata file already in
+the dataset is all the env branch needs — no new downloads.
