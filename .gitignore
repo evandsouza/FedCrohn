@@ -23,3 +23,8 @@ data/
 
 # Logs
 *.log
+# ======================
+# DEMO APP: keep its small data + trained model (needed to run / deploy it)
+# ======================
+!demo/data/
+!demo/**/*.pkl

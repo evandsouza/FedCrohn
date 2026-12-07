@@ -1,3 +1,41 @@
+# FedCrohn: Final Model
+
+**Federated, severity-aware Graph Attention Network for Crohn's disease, with environmental factors.**
+The final model is a GAT over the STRING v12 gene graph (691 genes) with a diagnosis head, a CORAL ordinal
+severity head (SES-CD, 4 levels) and a late-fusion environmental branch (17 HMP2 exposures), trained with
+FedAvg across 4 hospitals (HMP2 sites), with optional differential privacy.
+
+## Where things are
+
+| Folder | Contents |
+|---|---|
+| `severity/` | **Final model code**: `hmp2_loader.py` (data), `env_features.py` (environmental factors), `severity_model.py` (model, CORAL loss, DP, FedAvg), `run_severity_fl.py` (federated training + evaluation), `severity_xai.py` (explainability), `fedcrohn_severity.ipynb` (Kaggle notebook, experiments E1–E4), `smoke_test_env.py` |
+| `severity/results/final_env_vs_noenv/` | Final Kaggle results (3 seeds × 5 folds): per-fold and per-site CSVs, env-only baseline, env permutation importance, result charts |
+| `sources/` | Shared model code: GAT (`GATmodel.py`), GCN baseline (`GraphConv.py`), STRING graph builder |
+| `demo/` | Streamlit demo app, one tab per module (see `demo/README.md`) |
+| `docs/` | Requirements specification, pseudocode, implementation details, results, explanation guide |
+| root `*.py`, `notebooks/` | Original baseline pipeline (CAGI exome, Flower client/server) |
+
+## Final results (15 participant-level folds)
+
+| Metric | Severity-only | Severity + env (final) |
+|---|---|---|
+| Diagnosis AUC | 0.614 | 0.630 |
+| Severity Spearman ρ | 0.291 | 0.328 |
+| Severity MAE (majority baseline 0.808) | 0.768 | 0.764 |
+
+Adding environmental factors gives a small, non-significant improvement (env better in 9/15 folds, Wilcoxon p > 0.3).
+
+## Run it
+
+- **Experiments:** upload the repo's `severity/` files + data to a Kaggle dataset and run `severity/fedcrohn_severity.ipynb` (setup cells 1–7, then E1–E3).
+- **Demo:** `cd demo && pip install -r requirements.txt && streamlit run app.py`
+- **Smoke test:** `python severity/smoke_test_env.py path/to/hmp2_metadata.csv`
+
+Raw data is not in the repo (see `.gitignore`), except the small public HMP2 files the demo needs in `demo/data/`.
+
+---
+
 
 # WHAT IS Genome Interpretation?#
 Genome Interpretation (GI) is the challenging endeavor of modeling and understanding the genotype-phenotype relationship. Thanks to the flexibilit of Neural Networks (NN) methods, it is now possible to build ad-hoc models to tackle this challenge. 
